@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="description" content="Test de débit Internet privé et sans publicité.">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <link rel="stylesheet" href="styles.css">
+  <title>NET CHECK</title>
+</head>
+<body>
+  <main class="app">
+    <header>
+      <div class="brand"><div class="brand-icon">N</div><div><h1>NET CHECK</h1><p>DIAGNOSTIC RÉSEAU</p></div></div>
+      <span class="privacy"><i></i> PRIVÉ</span>
+    </header>
+
+    <section class="hero panel">
+      <div class="eyebrow">DÉBIT DESCENDANT</div>
+      <div class="speed"><span id="download">— —</span><small>Mbps</small></div>
+      <div class="status" id="status">Prêt à tester</div>
+      <button id="start" class="primary">LANCER LE SPEEDTEST <span>→</span></button>
+      <div class="progress"><div id="progressBar"></div></div>
+      <div class="phase" id="phase">Le test utilise une infrastructure publique Cloudflare.</div>
+    </section>
+
+    <section class="metrics">
+      <article class="panel metric"><div class="metric-head"><span class="metric-icon blue">↑</span><span>UPLOAD</span></div><strong id="upload">—</strong><small>Mbps</small></article>
+      <article class="panel metric"><div class="metric-head"><span class="metric-icon green">◷</span><span>PING</span></div><strong id="ping">—</strong><small>ms</small></article>
+      <article class="panel metric"><div class="metric-head"><span class="metric-icon purple">≈</span><span>JITTER</span></div><strong id="jitter">—</strong><small>ms</small></article>
+    </section>
+
+    <section class="panel details">
+      <div class="section-title">INFORMATIONS RÉSEAU</div>
+      <div class="detail-row"><span>Connexion</span><strong id="connection">Détection indisponible sur iOS</strong></div>
+      <div class="detail-row"><span>Adresse IP locale</span><strong>Non accessible depuis Safari</strong></div>
+      <div class="detail-row"><span>Signal Wi-Fi (dBm)</span><strong>Non exposé par iOS</strong></div>
+      <div class="detail-row"><span>Serveur de test</span><strong>Cloudflare · automatique</strong></div>
+    </section>
+
+    <section class="panel details">
+      <div class="section-title">DERNIERS TESTS <button id="clear" class="text-button">Effacer</button></div>
+      <div id="history" class="history-empty">Aucun test enregistré.</div>
+    </section>
+
+    <footer>Sans compte · Sans publicité · Sans cookies · Historique conservé sur cet appareil</footer>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
