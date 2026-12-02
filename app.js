@@ -34,7 +34,7 @@ async function latencyTest() {
   const values = [];
   for (let i=0;i<8;i++) {
     const t = performance.now();
-    const response = await timedFetch(`https://speed.cloudflare.com/__down?bytes=0?nc=${Date.now()}-${i}`);
+    const response = await timedFetch(`https://speed.cloudflare.com/__down?bytes=0&nc=${Date.now()}-${i}`);
     if (!response.ok) throw new Error("Serveur de test momentanément indisponible.");
     await response.text();
     values.push(performance.now()-t);
