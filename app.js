@@ -4,32 +4,32 @@ const historyKey = "netcheck-history-v1";
 const SERVER = "https://net-check-server.c-dekervizic.workers.dev";
 const DOWNLOAD_STREAMS = 4;
 const UPLOAD_STREAMS = 3;
-const TEST_MS = 8000;
-const LATENCY_SAMPLES = 15;
+const TEST_MS = 4000;
+const LATENCY_SAMPLES = 5;
+const DOWNLOAD_GRACE_MS = 1500;
+const UPLOAD_GRACE_MS = 4000;
 
 let running = false;
 
-function setProgress(p, label) {
-  $("progressBar").style.width = `${p}%`;
+function setProgress(progress, label) {
+  $("progressBar").style.width = `${Math.max(0, Math.min(100, progress))}%`;
   $("phase").textContent = label;
 }
 
-function fmt(n) {
-  return Number.isFinite(n)
-    ? (n < 10 ? n.toFixed(2) : n.toFixed(1))
+function fmt(value) {
+  return Number.isFinite(value)
+    ? (value < 10 ? value.toFixed(2) : value.toFixed(1))
     : "—";
 }
 
 function loadHistory() {
   let items = [];
-
   try {
     items = JSON.parse(localStorage.getItem(historyKey) || "[]");
   } catch {}
 
   const history = $("history");
   history.replaceChildren();
-
   if (!items.length) {
     history.textContent = "Aucun test enregistré.";
     history.className = "history-empty";
@@ -37,280 +37,249 @@ function loadHistory() {
   }
 
   history.className = "";
-
   items.slice(0, 5).forEach(item => {
     const row = document.createElement("div");
     row.className = "history-item";
-
     const left = document.createElement("div");
-
     const date = document.createElement("small");
     date.textContent = item.date;
-
     const label = document.createElement("strong");
     label.textContent = `${item.down} Mbps ↓ · ${item.up} Mbps ↑`;
-
     left.append(label, date);
-
     const ping = document.createElement("strong");
     ping.textContent = `${item.ping} ms`;
-
     row.append(left, ping);
     history.append(row);
   });
 }
 
-function fetchTimed(url, options = {}, timeout = 30000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-
-  return fetch(url, {
-    ...options,
-    signal: controller.signal,
-    cache: "no-store"
-  }).finally(() => clearTimeout(timer));
+function requestId() {
+  return globalThis.crypto?.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random()}`;
 }
 
 function randomData(bytes) {
   const data = new Uint8Array(bytes);
-
-  for (let i = 0; i < bytes; i += 65536) {
-    crypto.getRandomValues(
-      data.subarray(i, Math.min(i + 65536, bytes))
-    );
+  for (let offset = 0; offset < bytes; offset += 65536) {
+    crypto.getRandomValues(data.subarray(offset, Math.min(offset + 65536, bytes)));
   }
-
   return data;
 }
 
-function percentile(values, p) {
+function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.min(
-    sorted.length - 1,
-    Math.floor((sorted.length - 1) * p)
-  )];
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[middle]
+    : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+async function pingRequest(timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = performance.now();
+  try {
+    const response = await fetch(`${SERVER}/ping?nc=${requestId()}`, {
+      signal: controller.signal,
+      cache: "no-store"
+    });
+    if (!response.ok) throw new Error(`Ping HTTP ${response.status}`);
+    await response.arrayBuffer();
+    return performance.now() - started;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function latencyTest() {
-  const values = [];
-
+  // Une requête d’échauffement ouvre la connexion; elle n’entre pas dans le résultat.
+  await pingRequest();
+  const samples = [];
   for (let i = 0; i < LATENCY_SAMPLES; i++) {
-    const t = performance.now();
-    const id = crypto.randomUUID?.() || `${Date.now()}-${i}`;
-
-    const response = await fetchTimed(
-      `${SERVER}/ping?nc=${id}`,
-      {},
-      10000
-    );
-
-    if (!response.ok) {
-      throw new Error("Erreur serveur pendant le test ping.");
-    }
-
-    await response.arrayBuffer();
-    values.push(performance.now() - t);
-
-    setProgress(
-      3 + ((i + 1) / LATENCY_SAMPLES) * 12,
-      "Mesure de la latence…"
-    );
+    samples.push(await pingRequest());
+    setProgress(2 + ((i + 1) / LATENCY_SAMPLES) * 10, "Mesure de la latence HTTP…");
   }
-
-  const deltas = values.slice(1).map(
-    (value, i) => Math.abs(value - values[i])
-  );
-
+  const changes = samples.slice(1).map((value, i) => Math.abs(value - samples[i]));
   return {
-    ping: percentile(values, 0.5),
-    jitter: percentile(deltas, 0.5),
-    latencyP95: percentile(values, 0.95)
+    ping: median(samples),
+    jitter: changes.length ? median(changes) : 0
   };
 }
 
-async function downloadWorker(index, deadline, counter) {
+function errorText(error) {
+  if (error?.name === "AbortError") return "Délai dépassé pendant la mesure.";
+  return error?.message || "Erreur réseau inconnue.";
+}
+
+async function downloadWorker(index, deadline, counter, controllers) {
   while (performance.now() < deadline) {
-    const remaining = Math.max(
+    const controller = new AbortController();
+    controllers.add(controller);
+    const timeoutMs = Math.max(
       1000,
-      deadline - performance.now() + 3000
+      deadline - performance.now() + DOWNLOAD_GRACE_MS
     );
-
-    const response = await fetchTimed(
-      `${SERVER}/download?bytes=16000000&nc=${Date.now()}-${index}-${Math.random()}`,
-      {},
-      remaining
-    );
-
-    if (!response.ok || !response.body) {
-      throw new Error("Échec du test descendant.");
-    }
-
-    const reader = response.body.getReader();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-
-        if (done) break;
-
-        counter.bytes += value.byteLength;
-
-        if (performance.now() >= deadline) {
-          await reader.cancel();
-          break;
-        }
+      const response = await fetch(
+        `${SERVER}/download?bytes=16000000&nc=${Date.now()}-${index}-${requestId()}`,
+        { signal: controller.signal, cache: "no-store" }
+      );
+      if (!response.ok) {
+        throw new Error(`Téléchargement HTTP ${response.status}.`);
       }
+      if (!response.body) {
+        throw new Error("Le Worker n’a pas fourni de flux de téléchargement.");
+      }
+
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          counter.bytes += value.byteLength;
+          if (performance.now() >= deadline) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } catch (error) {
+      // L’annulation à la fin de la fenêtre est normale; une panne avant celle-ci ne l’est pas.
+      if (performance.now() >= deadline) return;
+      throw new Error(`Téléchargement interrompu : ${errorText(error)}`);
     } finally {
-      reader.releaseLock();
+      clearTimeout(timer);
+      controllers.delete(controller);
+      controller.abort();
     }
   }
 }
 
 async function downloadTest() {
   const counter = { bytes: 0 };
-  const startAt = performance.now();
-  const deadline = startAt + TEST_MS;
-
-  setProgress(
-    18,
-    `Téléchargement parallèle (${DOWNLOAD_STREAMS} flux)…`
-  );
+  const controllers = new Set();
+  const started = performance.now();
+  const deadline = started + TEST_MS;
+  setProgress(12, `Téléchargement parallèle (${DOWNLOAD_STREAMS} flux)…`);
 
   const tasks = Array.from(
     { length: DOWNLOAD_STREAMS },
-    (_, index) => downloadWorker(index, deadline, counter)
+    (_, index) => downloadWorker(index, deadline, counter, controllers)
   );
 
   const timer = setInterval(() => {
-    const progress = Math.min(
-      42,
-      18 + ((performance.now() - startAt) / TEST_MS) * 24
-    );
-
-    setProgress(
-      progress,
-      `Téléchargement parallèle… ${DOWNLOAD_STREAMS} flux`
-    );
+    const elapsed = Math.max(0.1, (performance.now() - started) / 1000);
+    const liveMbps = counter.bytes * 8 / elapsed / 1e6;
+    $("download").textContent = fmt(liveMbps);
+    const progress = 12 + Math.min(1, (performance.now() - started) / TEST_MS) * 38;
+    setProgress(progress, `Téléchargement parallèle… ${DOWNLOAD_STREAMS} flux`);
   }, 250);
 
   try {
     await Promise.all(tasks);
   } finally {
     clearInterval(timer);
+    controllers.forEach(controller => controller.abort());
   }
 
-  const seconds = (performance.now() - startAt) / 1000;
-
+  const seconds = (performance.now() - started) / 1000;
   if (!counter.bytes || seconds < 1) {
-    throw new Error("Mesure de téléchargement trop courte.");
+    throw new Error("Aucune donnée de téléchargement reçue.");
   }
-
-  return (counter.bytes * 8) / seconds / 1e6;
+  return counter.bytes * 8 / seconds / 1e6;
 }
 
-async function uploadWorker(index, deadline, counter) {
+async function uploadWorker(index, deadline, counter, controllers) {
   while (performance.now() < deadline) {
-    const bytes = 2_000_000;
+    const bytes = 1_000_000;
     const payload = randomData(bytes);
-
-    const response = await fetchTimed(
-      `${SERVER}/upload?nc=${Date.now()}-${index}-${Math.random()}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/octet-stream"
-        },
-        body: payload
-      },
-      60000
+    const controller = new AbortController();
+    controllers.add(controller);
+    const timeoutMs = Math.max(
+      1000,
+      deadline - performance.now() + UPLOAD_GRACE_MS
     );
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    if (!response.ok) {
-      throw new Error(`Échec de l’envoi (HTTP ${response.status}).`);
-    }
-
-    const result = await response.json();
-
-    if (result.received !== bytes) {
-      throw new Error(
-        "Le Worker n’a pas confirmé tous les octets envoyés."
+    try {
+      const response = await fetch(
+        `${SERVER}/upload?nc=${Date.now()}-${index}-${requestId()}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: payload,
+          signal: controller.signal,
+          cache: "no-store"
+        }
       );
+      if (!response.ok) throw new Error(`Envoi HTTP ${response.status}.`);
+      const result = await response.json();
+      if (result.received !== bytes) {
+        throw new Error("Le Worker n’a pas confirmé tous les octets envoyés.");
+      }
+      counter.bytes += bytes;
+    } catch (error) {
+      if (performance.now() >= deadline) return;
+      throw new Error(`Envoi interrompu : ${errorText(error)}`);
+    } finally {
+      clearTimeout(timer);
+      controllers.delete(controller);
+      controller.abort();
     }
-
-    counter.bytes += bytes;
   }
 }
 
 async function uploadTest() {
   const counter = { bytes: 0 };
-  const startAt = performance.now();
-  const deadline = startAt + TEST_MS;
-
-  setProgress(
-    55,
-    `Envoi parallèle (${UPLOAD_STREAMS} flux)…`
-  );
+  const controllers = new Set();
+  const started = performance.now();
+  const deadline = started + TEST_MS;
+  setProgress(50, `Envoi parallèle (${UPLOAD_STREAMS} flux)…`);
 
   const tasks = Array.from(
     { length: UPLOAD_STREAMS },
-    (_, index) => uploadWorker(index, deadline, counter)
+    (_, index) => uploadWorker(index, deadline, counter, controllers)
   );
 
   const timer = setInterval(() => {
-    const progress = Math.min(
-      88,
-      55 + ((performance.now() - startAt) / TEST_MS) * 33
-    );
-
-    setProgress(
-      progress,
-      `Envoi parallèle… ${UPLOAD_STREAMS} flux`
-    );
+    const elapsed = Math.max(0.1, (performance.now() - started) / 1000);
+    const liveMbps = counter.bytes * 8 / elapsed / 1e6;
+    $("upload").textContent = fmt(liveMbps);
+    const progress = 50 + Math.min(1, (performance.now() - started) / TEST_MS) * 45;
+    setProgress(progress, `Envoi parallèle… ${UPLOAD_STREAMS} flux`);
   }, 250);
 
   try {
     await Promise.all(tasks);
   } finally {
     clearInterval(timer);
+    controllers.forEach(controller => controller.abort());
   }
 
-  const seconds = (performance.now() - startAt) / 1000;
-
+  const seconds = (performance.now() - started) / 1000;
   if (!counter.bytes || seconds < 1) {
-    throw new Error("Mesure d’envoi trop courte.");
+    throw new Error("Aucune donnée d’envoi confirmée par le Worker.");
   }
-
-  return (counter.bytes * 8) / seconds / 1e6;
+  return counter.bytes * 8 / seconds / 1e6;
 }
 
 async function runTest() {
   if (running) return;
-
   running = true;
   start.disabled = true;
   start.textContent = "TEST EN COURS…";
-
   $("status").textContent = "Connexion au serveur…";
-
   ["download", "upload", "ping", "jitter"].forEach(id => {
     $(id).textContent = "—";
   });
-
   setProgress(0, "Connexion au serveur de test…");
 
   try {
-    const check = await fetchTimed(
-      `${SERVER}/ping?nc=${Date.now()}`,
-      {},
-      10000
-    );
-
-    if (!check.ok) {
-      throw new Error("Serveur de test inaccessible.");
-    }
-
-    await check.arrayBuffer();
-
     const latency = await latencyTest();
     $("ping").textContent = fmt(latency.ping);
     $("jitter").textContent = fmt(latency.jitter);
@@ -338,29 +307,17 @@ async function runTest() {
     };
 
     let items = [];
-
     try {
       items = JSON.parse(localStorage.getItem(historyKey) || "[]");
     } catch {}
-
     try {
-      localStorage.setItem(
-        historyKey,
-        JSON.stringify([item, ...items].slice(0, 20))
-      );
+      localStorage.setItem(historyKey, JSON.stringify([item, ...items].slice(0, 20)));
     } catch {}
-
     loadHistory();
   } catch (error) {
     console.error(error);
     $("status").textContent = "Test interrompu";
-
-    setProgress(
-      0,
-      error.name === "AbortError"
-        ? "Délai dépassé. Réessaie."
-        : error.message || "Erreur réseau."
-    );
+    setProgress(0, errorText(error));
   } finally {
     running = false;
     start.disabled = false;
